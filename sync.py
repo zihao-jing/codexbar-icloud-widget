@@ -1,4 +1,4 @@
-import os, json, datetime as dt, math, time, subprocess as sp, concurrent.futures as cf, tempfile
+import os, sys, json, hashlib, traceback, datetime as dt, math, time, subprocess as sp, concurrent.futures as cf, tempfile
 from pathlib import Path
 os.umask(0o077)
 home = Path.home()
@@ -9,15 +9,36 @@ docs = cloud / 'iCloud~dk~simonbs~Scriptable/Documents'
 names = ['Codex', 'Claude', 'AGY Gemini', 'AGY 3P', 'ZenMux', 'Ali Plan', 'Volc Plan']
 groups = {'codex': [0], 'claude': [1], 'antigravity': [2, 3], 'zenmux': [4], 'alibabatokenplan': [5], 'doubao': [6]}
 
-def atomic(p, body):
-    if p.exists() and p.read_text() == body:
-        return
+def atomic(p, body, compare=True):
+    if compare and p.exists():
+        try:
+            if p.read_text() == body:
+                return
+        except OSError:
+            pass
     with tempfile.NamedTemporaryFile(mode='w', dir=p.parent, delete=False, encoding='utf-8') as f:
         f.write(body)
     try:
         os.replace(f.name, p)
     finally:
         Path(f.name).unlink(missing_ok=True)
+
+def sync_file(p, body, synced):
+    key = str(p)
+    digest = hashlib.sha256(body.encode('utf-8')).hexdigest()
+    if p.exists() and synced.get(key) == digest:
+        return
+    atomic(p, body, compare=True)
+    synced[key] = digest
+
+def head(p, size=280):
+    with p.open('rb') as f:
+        return f.read(size).decode('utf-8', 'ignore')
+
+def log_err(context, exc):
+    ts = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime())
+    print(f'[{ts}] {context}: {exc!r}', file=sys.stderr)
+    traceback.print_exception(type(exc), exc, exc.__traceback__, file=sys.stderr)
 
 def stamp(t):
     if not t:
@@ -129,31 +150,70 @@ def main():
                 lines.append(f'{label}   {pct}%' + ('    ' + when(t) if t else ''))
         lines.append('上次读取 ' + when(r['at']) if r.get('stale') and r.get('at') else '')
         lines.append('')
+    synced_path = base / 'synced.json'
     try:
-        if drive.is_dir():
-            out = drive / 'AI Usage'
+        synced = json.loads(synced_path.read_text()) if synced_path.exists() else {}
+        if not isinstance(synced, dict):
+            synced = {}
+    except (OSError, ValueError):
+        synced = {}
+    synced_before = dict(synced)
+
+    if drive.is_dir():
+        out = drive / 'AI Usage'
+        drive_err = None
+        try:
             out.mkdir(exist_ok=True)
-            atomic(out / '用量.txt', '\n'.join(lines))
-            atomic(out / 'AI Usage.js', script)
+        except OSError as e:
+            drive_err = type(e).__name__
+            log_err(f'drive mkdir {out}', e)
+        if drive_err is None:
             package = dict(always_run_in_app=False, icon=dict(color='teal', glyph='chart-bar'), name='AI Usage', script=script, share_sheet_inputs=[])
-            atomic(out / 'AI Usage.scriptable', json.dumps(package, ensure_ascii=False))
-            atomic(out / 'ai-usage-v1.json', body)
-            state['drive'] = 'ok'
-    except OSError as e:
-        state['drive'] = type(e).__name__
-    try:
-        folder = docs.parent
-        if folder.is_dir():
+            drive_files = [
+                (out / 'ai-usage-v1.json', body),
+                (out / '用量.txt', '\n'.join(lines)),
+                (out / 'AI Usage.js', script),
+                (out / 'AI Usage.scriptable', json.dumps(package, ensure_ascii=False)),
+            ]
+            for path, content in drive_files:
+                try:
+                    sync_file(path, content, synced)
+                except OSError as e:
+                    drive_err = drive_err or type(e).__name__
+                    log_err(f'drive write {path}', e)
+        state['drive'] = 'ok' if drive_err is None else drive_err
+
+    folder = docs.parent
+    if folder.is_dir():
+        widget_err = None
+        try:
             docs.mkdir(exist_ok=True)
+        except OSError as e:
+            widget_err = type(e).__name__
+            log_err(f'widget mkdir {docs}', e)
+        if widget_err is None:
+            try:
+                sync_file(docs / 'ai-usage-v1.json', body, synced)
+            except OSError as e:
+                widget_err = type(e).__name__
+                log_err(f'widget write {docs / "ai-usage-v1.json"}', e)
             target = docs / 'AI Usage.js'
-            if not target.exists() or 'AIUsageWidget-v1' in target.read_text()[:280]:
-                atomic(target, script)
-                state['widget'] = 'ok'
-            else:
-                state['widget'] = 'name conflict'
-            atomic(docs / 'ai-usage-v1.json', body)
-    except OSError as e:
-        state['widget'] = type(e).__name__
+            try:
+                # A recorded digest means this file is ours; only read an unknown file's header.
+                if str(target) in synced or not target.exists() or 'AIUsageWidget-v1' in head(target):
+                    sync_file(target, script, synced)
+                else:
+                    widget_err = widget_err or 'name conflict'
+            except OSError as e:
+                widget_err = widget_err or type(e).__name__
+                log_err(f'widget write {target}', e)
+        state['widget'] = 'ok' if widget_err is None else widget_err
+
+    if synced != synced_before:
+        try:
+            atomic(synced_path, json.dumps(synced, indent=2, ensure_ascii=False))
+        except OSError as e:
+            log_err(f'write {synced_path}', e)
     atomic(base / 'status.json', json.dumps(state))
 if __name__ == '__main__':
     main()
